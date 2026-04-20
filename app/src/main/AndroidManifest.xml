@@ -36,6 +36,7 @@
         <activity
             android:name=".RequestPermissionsActivity"
             android:excludeFromRecents="true"
+            android:noHistory="false"
             android:taskAffinity="" />
     </application>
 

@@ -1,7 +1,5 @@
 package es.uji.geotec.symptomswearos;
 
-import androidx.appcompat.app.AppCompatActivity;
-
 import android.app.Activity;
 import android.content.res.Resources;
 import android.os.Build;
@@ -17,18 +15,23 @@ import android.widget.ProgressBar;
 
 import es.uji.geotec.symptomswearos.command.CollectionCommand;
 import es.uji.geotec.symptomswearos.command.RemoteCollectionCommand;
+import es.uji.geotec.wearossensors.command.CommandClient;
 import es.uji.geotec.wearossensors.permissions.PermissionsManager;
-import es.uji.geotec.wearossensors.plainmessage.PlainMessage;
 import es.uji.geotec.wearossensors.plainmessage.PlainMessageClient;
-import es.uji.geotec.wearossensors.sensor.WearSensor;
+import es.uji.geotec.wearossensors.sensor.WearSensor; // Android Studio may flag this as unresolved, but it builds fine
 
 public class MainActivity extends Activity {
 
     private LinearLayout linearLayout;
     private CollectionCommand command;
+    private CommandClient commandClient;
     private PlainMessageClient messageClient;
     private ProgressBar progressBar;
     private String message;
+
+    // needed to handle the edge case where the connection drops mid-exposure
+    private boolean isCollecting = false;
+
     private enum UIState {
         COLLECTION,
         WAITING,
@@ -44,27 +47,38 @@ public class MainActivity extends Activity {
         setupDestination();
         progressBar = findViewById(R.id.progress_bar);
 
+        // don't rely on XML visibility defaults — the activity can be recreated
+        // when the watch reconnects, and we want a predictable starting point
+        switchUI(UIState.PERMISSIONS_PENDING);
+
         messageClient = new PlainMessageClient(this);
         messageClient.registerListener(message -> {
-            this.message = message.getPlainMessage().getMessage().toString(); // Exposure started
-            Log.d("Received message", this.message.toString()); // ReceivedMessage{senderNodeId='adf339e4', plainMessage=PlainMessage{message='Exposure started', inResponseTo=null}, requiresResponse=false}
+            this.message = message.getPlainMessage().getMessage().toString();
+            Log.d("Received message", this.message);
             switch (this.message) {
                 case "Permissions granted":
                     runOnUiThread(() -> {
-                        switchUI(UIState.WAITING);
+                        // if the connection dropped while an exposure was running,
+                        // clean that up instead of just flipping to WAITING —
+                        // otherwise the sensor keeps running and the animation sticks
+                        if (isCollecting) {
+                            stopCollection();
+                        } else {
+                            switchUI(UIState.WAITING);
+                        }
                     });
                     break;
+
                 case "Permissions denied":
-                    runOnUiThread(() -> {
-                        switchUI(UIState.PERMISSIONS_PENDING);
-                    });
+                    runOnUiThread(() -> switchUI(UIState.PERMISSIONS_PENDING));
                     break;
+
                 case "Exposure started":
-                    this.startCollection();
+                    runOnUiThread(this::startCollection);
                     break;
 
                 case "Exposure finished":
-                    this.stopCollection();
+                    runOnUiThread(this::stopCollection);
                     break;
             }
         });
@@ -89,29 +103,30 @@ public class MainActivity extends Activity {
         // this.command = new LocalCollectionCommand(this);
     }
 
+    // call from UI thread only
     public void startCollection() {
-        // activate sensor
+        isCollecting = true;
         WearSensor heartRateSensor = WearSensor.HEART_RATE;
-        setupAnimation();
         this.command.executeStart(heartRateSensor);
-        runOnUiThread(() -> {
-            switchUI(UIState.COLLECTION);
-        });
+        setupAnimation();
+        switchUI(UIState.COLLECTION);
     }
 
+    // call from UI thread only
     public void stopCollection() {
+        isCollecting = false;
         WearSensor heartRateSensor = WearSensor.HEART_RATE;
+        this.command.executeStop(heartRateSensor);
 
+        // clear before hiding — if you do it the other way around the animation
+        // can stay attached to the view and come back when it becomes visible again
         ImageView imageView = findViewById(R.id.heart_icon);
         imageView.clearAnimation();
 
-        this.command.executeStop(heartRateSensor);
-
-        runOnUiThread(() -> {
-            switchUI(UIState.WAITING);
-        });
+        switchUI(UIState.WAITING);
     }
 
+    // call from UI thread only
     public void setupAnimation() {
         Animation pulsating_animation = AnimationUtils.loadAnimation(this, R.anim.pulsating_animation);
         Animation blinking_animation = AnimationUtils.loadAnimation(this, R.anim.blinking_animation);
@@ -133,7 +148,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    // call from UI thread only
     public void switchUI(UIState state) {
+        // always clear the animation when leaving COLLECTION, no matter how we got here
+        if (state != UIState.COLLECTION) {
+            ImageView imageView = findViewById(R.id.heart_icon);
+            if (imageView != null) {
+                imageView.clearAnimation();
+            }
+        }
+
         switch (state) {
             case PERMISSIONS_PENDING:
                 findViewById(R.id.inform_permissions_pending).setVisibility(View.VISIBLE);
